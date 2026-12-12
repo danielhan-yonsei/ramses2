@@ -1766,13 +1766,15 @@ SUBROUTINE compCoolrate_d(r, tables, T, held, ne, nN, nI, dC_dT, dC_dne, dC_dnN,
 END SUBROUTINE compCoolrate_d
 
 !XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
-SUBROUTINE neq_coupled_lu(a, piv, sing)
+SUBROUTINE neq_coupled_lu(a, piv, rpv, sing)
   ! LU factorization in place, with partial pivoting by whole-row swaps;
-  ! sing if a pivot is zero or not a number
+  ! rpv holds the reciprocals of the pivots; sing if a pivot is zero or not
+  ! a number
   !-------------------------------------------------------------------------
   implicit none
   real(kind=8),dimension(neq_nz,neq_nz):: a
   integer,dimension(neq_nz):: piv
+  real(kind=8),dimension(neq_nz):: rpv
   logical:: sing
   !-------------------------------------------------------------------------
   integer:: i, j, k, p
@@ -1800,8 +1802,9 @@ SUBROUTINE neq_coupled_lu(a, piv, sing)
            a(p,j) = tmp
         end do
      endif
+     rpv(k) = 1d0/a(k,k)
      do i=k+1,neq_nz
-        a(i,k) = a(i,k)/a(k,k)
+        a(i,k) = a(i,k)*rpv(k)
         do j=k+1,neq_nz
            a(i,j) = a(i,j) - a(i,k)*a(k,j)
         end do
@@ -1810,32 +1813,37 @@ SUBROUTINE neq_coupled_lu(a, piv, sing)
 END SUBROUTINE neq_coupled_lu
 
 !XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
-SUBROUTINE neq_coupled_solve(a, piv, sc, JzN, JNz, dd, b)
-  ! b <- (I/(h g1) - J)^-1 b with the photon block eliminated.  dd holds the
-  ! photon diagonal 1/(h g1) - JNN, and a the LU factors of the Schur
-  ! complement I/(h g1) - Jzz - JzN dd^-1 JNz in variables scaled by sc:
+SUBROUTINE neq_coupled_solve(a, piv, rpv, sc, rsc, JzN, JNz, rdd, b)
+  ! b <- (I/(h g1) - J)^-1 b with the photon block eliminated.  rdd holds
+  ! 1/dd, dd being the photon diagonal 1/(h g1) - JNN, and a and rpv the LU
+  ! factors of the Schur complement I/(h g1) - Jzz - JzN dd^-1 JNz in
+  ! variables scaled by sc (rsc = 1/sc):
   !   T2 and fractions:  a (x_z/sc) = (b_z + JzN (b_N/dd))/sc
   !   photons:           x_N = (b_N + JNz x_z)/dd
   !-------------------------------------------------------------------------
   implicit none
   real(kind=8),dimension(neq_nz,neq_nz):: a
   integer,dimension(neq_nz):: piv
-  real(kind=8),dimension(neq_nz):: sc
+  real(kind=8),dimension(neq_nz):: rpv, sc, rsc
   real(kind=8),dimension(neq_nz,nrtgrp):: JzN
   real(kind=8),dimension(nrtgrp,neq_nz):: JNz
-  real(kind=8),dimension(nrtgrp):: dd
+  real(kind=8),dimension(nrtgrp):: rdd
   real(kind=8),dimension(neq_nz+nrtgrp):: b
   !-------------------------------------------------------------------------
   real(kind=8),dimension(neq_nz):: w
+  real(kind=8),dimension(nrtgrp):: bN
   real(kind=8):: s
   integer:: i, j, g
   !-------------------------------------------------------------------------
+  do g=1,nrtgrp
+     bN(g) = b(neq_nz+g)*rdd(g)
+  end do
   do i=1,neq_nz
      s = b(i)
      do g=1,nrtgrp
-        s = s + JzN(i,g)*b(neq_nz+g)/dd(g)
+        s = s + JzN(i,g)*bN(g)
      end do
-     w(i) = s/sc(i)
+     w(i) = s*rsc(i)
   end do
   do i=1,neq_nz                         ! Row swaps of the factorization
      if(piv(i) .ne. i) then
@@ -1853,7 +1861,7 @@ SUBROUTINE neq_coupled_solve(a, piv, sc, JzN, JNz, dd, b)
      do j=i+1,neq_nz
         w(i) = w(i) - a(i,j)*w(j)
      end do
-     w(i) = w(i)/a(i,i)
+     w(i) = w(i)*rpv(i)
   end do
   do i=1,neq_nz
      b(i) = w(i)*sc(i)
@@ -1863,7 +1871,7 @@ SUBROUTINE neq_coupled_solve(a, piv, sc, JzN, JNz, dd, b)
      do i=1,neq_nz
         s = s + JNz(g,i)*b(i)
      end do
-     b(neq_nz+g) = s/dd(g)
+     b(neq_nz+g) = s*rdd(g)
   end do
 END SUBROUTINE neq_coupled_solve
 
@@ -1907,12 +1915,13 @@ SUBROUTINE neq_coupled_cell(r, tables, ilevel, T2c, xionc, nHc, Zsolarc,     &
   real(kind=8),dimension(neq_nz,neq_nz):: Jzz, a
   real(kind=8),dimension(neq_nz,nrtgrp):: JzN
   real(kind=8),dimension(nrtgrp,neq_nz):: JNz
-  real(kind=8),dimension(nrtgrp):: JNN, dd, k0, k1
-  real(kind=8),dimension(neq_nz):: sc
+  real(kind=8),dimension(nrtgrp):: JNN, rdd, q, k0, k1
+  real(kind=8),dimension(neq_nz):: sc, rsc, rpv
   integer,dimension(neq_nz):: piv
   real(kind=8),dimension(1:ndim,1:nrtgrp):: Fp
   real(kind=8),dimension(1:ndim):: pg, Fstart, Fabs, dmom
   real(kind=8):: t, h, hnew, err, e, atol_i, kb, th, s, mom_fact, fmag
+  real(kind=8):: rh, rhg
   logical,dimension(neq_nz+nrtgrp):: active
   logical:: rejlast, rejmore, sing, last, accepted, failed
   integer:: i, j, g, natt, nactive
@@ -1941,6 +1950,9 @@ SUBROUTINE neq_coupled_cell(r, tables, ilevel, T2c, xionc, nHc, Zsolarc,     &
      do i=2,neq_nz
         sc(i) = MAX(ABS(y(i)), x_FM)
      end do
+     do i=1,neq_nz
+        rsc(i) = 1d0/sc(i)
+     end do
      accepted = .false.
      do while (.not. accepted .and. .not. failed)              ! Attempts
         natt = natt + 1
@@ -1950,34 +1962,39 @@ SUBROUTINE neq_coupled_cell(r, tables, ilevel, T2c, xionc, nHc, Zsolarc,     &
            failed = .true.
            cycle
         endif
+        rh = 1d0/h
+        rhg = 1d0/(h*ros_g1)
         do g=1,nrtgrp
-           dd(g) = 1d0/(h*ros_g1) - JNN(g)
+           rdd(g) = 1d0/(rhg - JNN(g))
         end do
         do j=1,neq_nz
+           do g=1,nrtgrp
+              q(g) = JNz(g,j)*rdd(g)
+           end do
            do i=1,neq_nz
               s = -Jzz(i,j)
               do g=1,nrtgrp
-                 s = s - JzN(i,g)*JNz(g,j)/dd(g)
+                 s = s - JzN(i,g)*q(g)
               end do
-              a(i,j) = s*sc(j)/sc(i)
+              a(i,j) = s*(sc(j)*rsc(i))
            end do
-           a(j,j) = a(j,j) + 1d0/(h*ros_g1)
+           a(j,j) = a(j,j) + rhg
         end do
-        call neq_coupled_lu(a, piv, sing)
+        call neq_coupled_lu(a, piv, rpv, sing)
         if(sing) then
            h = ros_facsing*h
            rejlast = .true.
            cycle
         endif
         K(:,1) = f0(:)
-        call neq_coupled_solve(a, piv, sc, JzN, JNz, dd, K(:,1))
+        call neq_coupled_solve(a, piv, rpv, sc, rsc, JzN, JNz, rdd, K(:,1))
         yn(:) = y(:) + K(:,1)
         call neq_coupled_rhs(r, tables, ilevel, yn, nHc, Zsolarc, dNpdtc,   &
              fs, k1, 0, Jzz, JzN, JNz, JNN)
-        K(:,2) = fs(:) + (ros_c21/h)*K(:,1)
-        call neq_coupled_solve(a, piv, sc, JzN, JNz, dd, K(:,2))
-        K(:,3) = fs(:) + (ros_c31/h)*K(:,1) + (ros_c32/h)*K(:,2)
-        call neq_coupled_solve(a, piv, sc, JzN, JNz, dd, K(:,3))
+        K(:,2) = fs(:) + (ros_c21*rh)*K(:,1)
+        call neq_coupled_solve(a, piv, rpv, sc, rsc, JzN, JNz, rdd, K(:,2))
+        K(:,3) = fs(:) + (ros_c31*rh)*K(:,1) + (ros_c32*rh)*K(:,2)
+        call neq_coupled_solve(a, piv, rpv, sc, rsc, JzN, JNz, rdd, K(:,3))
         err = 0d0
         do i=1,neq_nz+nrtgrp
            yn(i) = y(i) + ros_m1*K(i,1) + ros_m2*K(i,2) + ros_m3*K(i,3)
